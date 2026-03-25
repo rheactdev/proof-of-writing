@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <title>Telemetry Playback</title>
+    <script type="module" src="https://unpkg.com/@vscode-elements/elements/dist/lib/index.js"></script>
+    <style>
+        :root {
+            --vscode-editor-background: #1e1e1e;
+            --vscode-editor-foreground: #d4d4d4;
+            --vscode-panel-background: #252526;
+            --vscode-panel-border: #444444;
+            --vscode-focusBorder: #007fd4;
+            --vscode-button-background: #0e639c;
+            --vscode-button-hoverBackground: #1177bb;
+        }
+
+        body {
+            background: var(--vscode-editor-background);
+            color: var(--vscode-editor-foreground);
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            margin: 0;
+            height: 100vh;
+            display: flex;
+            flex-direction: column;
+        }
+
+        /* Toolbar UI */
+        .toolbar {
+            background: var(--vscode-panel-background);
+            border-bottom: 1px solid var(--vscode-panel-border);
+            padding: 10px 20px;
+            display: flex;
+            gap: 15px;
+            align-items: center;
+            position: sticky;
+            top: 0;
+            z-index: 100;
+            box-shadow: 0 4px 6px rgba(0, 0, 0, 0.3);
+        }
+
+        #live-time {
+            font-family: 'Consolas', 'Courier New', monospace;
+            font-size: 1.1rem;
+            min-width: 220px;
+            text-align: right;
+            background: #1e1e1e;
+            padding: 4px 10px;
+            border-radius: 4px;
+            border: 1px solid var(--vscode-panel-border);
+        }
+
+        vscode-slider {
+            flex-grow: 1;
+            margin: 0 15px;
+        }
+
+        /* Empty State UI */
+        #empty-state {
+            flex-grow: 1;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 15px;
+        }
+
+        #empty-state h2 {
+            font-weight: 400;
+            margin: 0;
+            color: #cccccc;
+        }
+
+        #empty-state p {
+            color: #888888;
+            margin: 0 0 10px 0;
+        }
+
+        /* Editor Canvas */
+        .editor-container {
+            flex-grow: 1;
+            padding: 30px;
+            overflow-y: auto;
+            display: none;
+            /* Hidden until loaded */
+            justify-content: center;
+        }
+
+        #canvas-wrapper {
+            max-width: 850px;
+            width: 100%;
+        }
+
+        #canvas {
+            white-space: pre-wrap;
+            line-height: 1.6;
+            font-size: 1.15rem;
+            font-family: system-ui, -apple-system, sans-serif;
+            outline: none;
+        }
+
+        .cursor {
+            display: inline-block;
+            width: 8px;
+            height: 1.2rem;
+            background: #d4d4d4;
+            animation: blink 1s step-end infinite;
+            vertical-align: bottom;
+        }
+
+        @keyframes blink {
+            50% {
+                opacity: 0;
+            }
+        }
+    </style>
+</head>
+
+<body>
+
+    <div class="toolbar">
+        <input type="file" id="upload" accept=".json" style="display: none;">
+        <vscode-button id="upload-btn" secondary>Load File</vscode-button>
+
+        <vscode-button id="play-pause-btn" disabled>Play</vscode-button>
+
+        <vscode-slider id="scrubber" min="0" max="0" value="0" step="1" disabled></vscode-slider>
+
+        <vscode-textfield id="max-pause" value="500" size="5">
+            <span slot="content-before">Max Pause:</span>
+            <span slot="content-after">ms</span>
+        </vscode-textfield>
+
+        <div id="live-time">
+            <span style="color: #569cd6">00/00/0000</span> <span style="color: #ce9178">00:00:00</span>
+        </div>
+    </div>
+
+    <div id="empty-state">
+        <svg width="64" height="64" viewBox="0 0 24 24" fill="none" stroke="#666" stroke-width="1.5"
+            stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+            <polyline points="17 8 12 3 7 8"></polyline>
+            <line x1="12" y1="3" x2="12" y2="15"></line>
+        </svg>
+        <h2>No Telemetry Loaded</h2>
+        <p>Select a generated .json file from your workspace to verify human authorship.</p>
+        <vscode-button id="empty-upload-btn">Browse Files</vscode-button>
+    </div>
+
+    <div class="editor-container" id="scroll-target">
+        <div id="canvas-wrapper">
+            <div id="canvas"></div>
+        </div>
+    </div>
+
+    <script>
+        let logData = [];
+        let isPlaying = false;
+        let currentIndex = -1;
+        let timerId = null;
+        let baseStartTime = 0;
+        let activeMaxPause = 500; // Localized state for the Max Pause fix
+
+        const uploadInput = document.getElementById('upload');
+        const uploadBtn = document.getElementById('upload-btn');
+        const emptyUploadBtn = document.getElementById('empty-upload-btn');
+        const playPauseBtn = document.getElementById('play-pause-btn');
+        const scrubber = document.getElementById('scrubber');
+        const timeDisplay = document.getElementById('live-time');
+        const maxPauseInput = document.getElementById('max-pause');
+        const canvas = document.getElementById('canvas');
+        const scrollTarget = document.getElementById('scroll-target');
+        const emptyState = document.getElementById('empty-state');
+
+        // Parse Max Pause reliably
+        maxPauseInput.addEventListener('input', (e) => {
+            const parsed = parseInt(e.target.value, 10);
+            if (!isNaN(parsed)) {
+                activeMaxPause = parsed;
+            }
+        });
+
+        // Formats absolute epoch ms into styled MM/dd/yyyy HH:mm:ss
+        function formatDateTime(epochMs) {
+            const date = new Date(epochMs);
+            const MM = String(date.getMonth() + 1).padStart(2, '0');
+            const dd = String(date.getDate()).padStart(2, '0');
+            const yyyy = date.getFullYear();
+
+            const HH = String(date.getHours()).padStart(2, '0');
+            const mm = String(date.getMinutes()).padStart(2, '0');
+            const ss = String(date.getSeconds()).padStart(2, '0');
+
+            return `<span style="color: #569cd6">${MM}/${dd}/${yyyy}</span> <span style="color: #ce9178">${HH}:${mm}:${ss}</span>`;
+        }
+
+        // Core Rendering Engine
+        function renderStateUpTo(targetIndex) {
+            if (targetIndex < 0) {
+                canvas.innerHTML = '<span class="cursor"></span>';
+                timeDisplay.innerHTML = formatDateTime(baseStartTime);
+                return;
+            }
+
+            let currentText = "";
+            let trueElapsedMs = 0;
+
+            for (let i = 0; i <= targetIndex; i++) {
+                const step = logData[i];
+                trueElapsedMs += step.d;
+
+                if (step.type === 'insertText' || step.type === 'insertFromPaste' || step.type === 'insertParagraph') {
+                    currentText += step.data;
+                } else if (step.type === 'deleteContentBackward') {
+                    currentText = currentText.slice(0, -1);
+                }
+            }
+
+            canvas.innerText = currentText;
+            canvas.innerHTML += '<span class="cursor"></span>';
+
+            // Calculate exact real-world time of this specific keystroke
+            timeDisplay.innerHTML = formatDateTime(baseStartTime + trueElapsedMs);
+
+            scrollTarget.scrollTop = scrollTarget.scrollHeight;
+        }
+
+        // Asynchronous Playback Loop
+        function executeNextStep() {
+            if (!isPlaying || currentIndex >= logData.length - 1) {
+                isPlaying = false;
+                playPauseBtn.innerText = "Play";
+                return;
+            }
+
+            currentIndex++;
+            renderStateUpTo(currentIndex);
+            scrubber.value = currentIndex;
+
+            if (currentIndex < logData.length - 1) {
+                const nextStep = logData[currentIndex + 1];
+                // Apply the localized activeMaxPause variable
+                const sleepTime = Math.min(nextStep.d, activeMaxPause);
+                timerId = setTimeout(executeNextStep, sleepTime);
+            } else {
+                isPlaying = false;
+                playPauseBtn.innerText = "Play";
+            }
+        }
+
+        function togglePlayback() {
+            isPlaying = !isPlaying;
+            if (isPlaying) {
+                playPauseBtn.innerText = "Pause";
+                if (currentIndex >= logData.length - 1) {
+                    currentIndex = -1;
+                }
+                executeNextStep();
+            } else {
+                playPauseBtn.innerText = "Play";
+                clearTimeout(timerId);
+            }
+        }
+
+        // UI Event Listeners
+        uploadBtn.addEventListener('click', () => uploadInput.click());
+        emptyUploadBtn.addEventListener('click', () => uploadInput.click());
+
+        uploadInput.addEventListener('change', (e) => {
+            const file = e.target.files[0];
+            if (!file) return;
+
+            const reader = new FileReader();
+            reader.onload = (ev) => {
+                logData = JSON.parse(ev.target.result);
+
+                // Calculate total sequence duration
+                let totalDuration = 0;
+                for (let i = 0; i < logData.length; i++) {
+                    totalDuration += logData[i].d;
+                }
+
+                // Deduce start time by subtracting total duration from the file's OS save timestamp
+                baseStartTime = file.lastModified - totalDuration;
+
+                scrubber.max = logData.length - 1;
+                scrubber.value = 0;
+                currentIndex = -1;
+
+                playPauseBtn.disabled = false;
+                scrubber.disabled = false;
+
+                // Toggle views
+                emptyState.style.display = 'none';
+                scrollTarget.style.display = 'flex';
+
+                renderStateUpTo(-1);
+
+                // Auto-start requirement
+                if (!isPlaying) {
+                    togglePlayback();
+                }
+            };
+            reader.readAsText(file);
+        });
+
+        playPauseBtn.addEventListener('click', togglePlayback);
+
+        scrubber.addEventListener('input', (e) => {
+            clearTimeout(timerId);
+            currentIndex = parseInt(e.target.value, 10);
+            renderStateUpTo(currentIndex);
+        });
+
+        scrubber.addEventListener('change', (e) => {
+            if (isPlaying) {
+                executeNextStep();
+            }
+        });
+
+    </script>
+</body>
+
+</html>
